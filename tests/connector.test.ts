@@ -67,6 +67,55 @@ test('music output saved; idempotent request avoids second provider call', async
 test('daily cap and per-minute cap apply before billable provider request', async () => { const e = env(); e.MAX_REQUESTS_PER_DAY = '2'; let calls = 0; const mock = async () => { calls++; return { output_text: 'ok' }; }; await generate(e, 'u1', args(), mock); await generate(e, 'u1', args(), mock); const blocked = await generate(e, 'u1', args(), mock); assert.equal(blocked.error.code, 'LOCAL_LIMIT'); assert.equal(calls, 2); });
 test('raw SDK errors never return key, URL or prompt', async () => { const e = env(); const r = await generate(e, 'u1', args(), async () => { throw Object.assign(new Error('fake-secret-key & private prompt https://private.test'), { status: 403 }); }); assert.equal(r.error.code, 'GOOGLE_ACCESS_DENIED'); assert.doesNotMatch(JSON.stringify(r), /fake-secret|private prompt|private.test/); assert.doesNotMatch(JSON.stringify(safeError(new Error('secret'))), /secret/); });
 test('base64 validated and PCM wrapped as WAV', () => { assert.throws(() => decodeBase64('not-base64!', 100)); const wav = pcmToWav(Buffer.from([0, 0, 1, 0]), 24000, 1); assert.equal(wav.subarray(0, 4).toString(), 'RIFF'); assert.equal(wav.readUInt32LE(24), 24000); assert.equal(wav.length, 48); });
+test('both SDK paths omit default and explicit token limits for Nano Banana 3 on the wire', async () => {
+    const e = env();
+    const ref = await uploadFile(e, 'u1', { filename: 'ref.png', mime_type: 'image/png', data_base64: Buffer.from('sample').toString('base64') });
+    for (const api of ['interactions', 'generate_content'] as const) {
+        for (const options of [{}, { max_output_tokens: 8192, response_format: { type: 'image', image_size: '1K', aspect_ratio: '3:2' } }]) {
+            const request = await buildRequest(e, 'u1', generationSchema.parse({
+                ...args(), api, model: 'gemini-nano-banana-3', ...options,
+                input: [{ type: 'image', file_id: ref.id }, { type: 'text', text: 'Redraw.' }],
+            }));
+            const bodies: any[] = [];
+            const sdk = new GoogleGenAI({ apiKey: 'test-only-not-a-secret', httpOptions: {
+                fetch: async (input, init) => {
+                    const req = input instanceof Request ? input : new Request(input, init);
+                    bodies.push(await req.json());
+                    return Response.json(api === 'interactions' ? { id: 'mock-image', status: 'completed', steps: [] } : { candidates: [] });
+                }, retryOptions: { attempts: 1 },
+            } });
+            if (api === 'interactions') await sdk.interactions.create(request as Parameters<typeof sdk.interactions.create>[0], { maxRetries: 0 });
+            else await sdk.models.generateContent(request as Parameters<typeof sdk.models.generateContent>[0]);
+            assert.equal(bodies.length, 1);
+            const [body] = bodies;
+            assert.doesNotMatch(JSON.stringify(body), /"max_output_tokens"|"maxOutputTokens"/);
+            if (options.response_format) {
+                if (api === 'interactions') assert.deepEqual(body.response_format, options.response_format);
+                else assert.deepEqual(body.generationConfig.imageConfig, { imageSize: '1K', aspectRatio: '3:2' });
+            }
+        }
+    }
+});
+
+test('token limit handling uses model identity, independent of image input or output format', async () => {
+    const e = env();
+    const ref = await uploadFile(e, 'u1', { filename: 'ref.png', mime_type: 'image/png', data_base64: Buffer.from('sample').toString('base64') });
+    for (const api of ['interactions', 'generate_content']) {
+        for (const model of ['models/gemini-nano-banana-3', 'gemini-nano-banana-2.1', 'gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'nano-banana-pro-preview']) {
+            const request: any = await buildRequest(e, 'u1', generationSchema.parse({ ...args(), api, model }));
+            const config = api === 'interactions' ? request.generation_config : request.config;
+            assert.equal(Object.hasOwn(config, api === 'interactions' ? 'max_output_tokens' : 'maxOutputTokens'), false, model);
+        }
+        for (const max_output_tokens of [undefined, 256]) {
+            const request: any = await buildRequest(e, 'u1', generationSchema.parse({
+                ...args(), api, max_output_tokens, input: [{ type: 'image', file_id: ref.id }],
+            }));
+            const limit = api === 'interactions' ? request.generation_config.max_output_tokens : request.config.maxOutputTokens;
+            assert.equal(limit, max_output_tokens ?? 4096);
+        }
+    }
+});
+
 test('legacy generateContent maps structured schema without extra SDK capabilities', async () => { const e = env(); const r: any = await buildRequest(e, 'u1', generationSchema.parse({ ...args(), api: 'generate_content', response_format: { type: 'object', properties: { answer: { type: 'string' } } } })); assert.equal(r.config.responseMimeType, 'application/json'); assert.equal(r.config.candidateCount, 1); assert.equal(r.contents[0].parts[0].text, 'Test content'); assert.equal(r.config.tools, undefined); });
 test('real SDK serializes Interactions request against mock fetch only', async () => { const e = env(); const request: any = await buildRequest(e, 'u1', generationSchema.parse(args())); let calls = 0; const fakeFetch = async (input: any, init?: any) => { calls++; const url = typeof input === 'string' ? input : input.url; assert.match(url, /generativelanguage.googleapis.com\/v1beta\/interactions/); const body = typeof input === 'string' ? JSON.parse(init.body) : await input.json(); assert.equal(body.store, false); assert.equal(body.model, 'gemini-3.8-flash'); return new Response(JSON.stringify({ id: 'mock', status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'Mock answer' }] }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }); }; const sdk = new GoogleGenAI({ apiKey: 'test-only-not-a-secret', httpOptions: { fetch: fakeFetch, retryOptions: { attempts: 1 } } }); const result = await sdk.interactions.create(request as any, { maxRetries: 0 }); assert.equal(calls, 1); assert.equal(result.steps[0].type, 'model_output'); });
 
@@ -502,7 +551,7 @@ test('Omni preflight counts both endpoint images and preserves the authorized co
 
 test('connector status and MCP initialize advertise the same release and guidance', async () => {
     const e = env(); const current = await status(e, 'u1');
-    assert.equal(current.version, '1.6.6'); assert.match(current.usage_guidance, /video_config.task=image_to_video/); assert.match(current.usage_guidance, /at most two images/); assert.match(current.usage_guidance, /<LAST_FRAME>@Image2/);
+    assert.equal(current.version, '1.6.7'); assert.match(current.usage_guidance, /video_config.task=image_to_video/); assert.match(current.usage_guidance, /at most two images/); assert.match(current.usage_guidance, /<LAST_FRAME>@Image2/);
     const response = await handleMcp(new Request('https://unit.test/mcp', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) }), e);
     const body: any = await response.json(); assert.equal(body.result.serverInfo.version, current.version); assert.equal(body.result.instructions, current.usage_guidance);
 });

@@ -24,6 +24,10 @@ Inputs can be text or references to files uploaded through the MCP `upload_file`
 
 Generated text and media are saved with request results and authenticated download links. Raw PCM audio is wrapped as WAV. Provider output is not automatically quality-verified.
 
+## Nano Banana image generation
+
+Omit `max_output_tokens` for Nano Banana models, including `gemini-nano-banana-3`. Both API paths remove the default and any explicit token limit before sending the request. [Google’s image generation guide](https://aistudio.google.com/docs/image-generation) explains that this field can cause request failures and does not limit image costs. Use `response_format.image_size` with `response_format.type` set to `image` to select an output size on supported models.
+
 ## Video analysis
 
 Static video sampling is the default. Video input fields include:
