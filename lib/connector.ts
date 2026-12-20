@@ -101,7 +101,7 @@ export function client(env: Env, polling = false, onMetrics?: (metrics: Readback
     throw new ConnectorError('NOT_CONFIGURED', 'Add GEMINI_API_KEY as a secret in Sites Settings, then redeploy.', 409); return new GoogleGenAI({ apiKey: env.GEMINI_API_KEY, apiVersion: 'v1beta', httpOptions: { timeout: LIMITS.timeoutMs, retryOptions: { attempts: 1 }, ...(polling ? {fetch:filteredProviderFetch(videoMedia ? LIMITS.videoPollResponseBytes : LIMITS.pollResponseBytes,LIMITS.pollReadBytes,globalThis.fetch,onMetrics,videoMedia,onRequestAuth)} : {}) } }); }
 export async function status(env: Env, owner: string) { const day = new Date().toISOString().slice(0, 10); const used = await env.DB.prepare('SELECT count FROM budget WHERE owner=? AND window=?').bind(owner, `generation:${day}`).first<{
     count: number;
-}>(); return { name: 'AI Studio Connector', version: '1.6.6', sdk: '@google/genai 2.26.0', key_configured: Boolean(env.GEMINI_API_KEY), google_connection_verified: false, access: 'owner_only', limits: { ...LIMITS, generationsPerDay: dailyLimit(env), generationAttemptsToday: used?.count ?? 0 }, setup_url: 'https://chatgpt.com/sites', setup: 'AI Studio Connector → More actions → Settings → add GEMINI_API_KEY marked secret → redeploy', usage_guidance: GUIDANCE }; }
+}>(); return { name: 'AI Studio Connector', version: '1.6.7', sdk: '@google/genai 2.26.0', key_configured: Boolean(env.GEMINI_API_KEY), google_connection_verified: false, access: 'owner_only', limits: { ...LIMITS, generationsPerDay: dailyLimit(env), generationAttemptsToday: used?.count ?? 0 }, setup_url: 'https://chatgpt.com/sites', setup: 'AI Studio Connector → More actions → Settings → add GEMINI_API_KEY marked secret → redeploy', usage_guidance: GUIDANCE }; }
 function checkJson(value: unknown, depth = 0) { if (depth > 12)
     throw new ConnectorError('INVALID_SCHEMA', 'Response schema is too deep.'); if (Array.isArray(value)) {
     for (const v of value)
@@ -116,6 +116,14 @@ else if (value && typeof value === 'object') {
         checkJson(v, depth + 1);
     }
 } }
+// Nano Banana does not support output token limits, including the schema default.
+// Match generation models only. An image input can also be a text analysis request.
+const nanoBananaModels = new Set([
+    'gemini-nano-banana-3', 'gemini-nano-banana-2.1', 'nano-banana-pro-preview',
+    'gemini-3-pro-image', 'gemini-3-pro-image-preview', 'gemini-2.5-flash-image',
+    'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gemini-3.1-flash-lite-image',
+]);
+
 export async function buildRequest(env: Env, owner: string, a: z.infer<typeof generationSchema>) {
     if (a.response_format) {
         if (JSON.stringify(a.response_format).length > 16000)
@@ -157,9 +165,11 @@ export async function buildRequest(env: Env, owner: string, a: z.infer<typeof ge
     }
     if (bytes > LIMITS.inputBytes)
         throw new ConnectorError('INPUT_TOO_LARGE', 'Combined input exceeds 8 MiB.');
+    const model = a.model.replace(/^models\//, '');
+    const omitTokenLimit = nanoBananaModels.has(model);
     if (a.api === 'interactions')
-        return { model: a.model.replace(/^models\//, ''), input: [{ type: 'user_input', content }], store: a.background === true, stream: false, ...(a.background !== undefined ? {background:a.background} : {}), generation_config: { max_output_tokens: a.max_output_tokens, ...(a.response_format?.type === 'video' && content.filter(p => p.type === 'image').length === 2 ? { video_config: { task: 'image_to_video' } } : {}), ...(a.temperature !== undefined ? { temperature: a.temperature } : {}), ...(a.seed !== undefined ? { seed: a.seed } : {}), ...(a.speech_config ? { speech_config: a.speech_config } : {}) }, ...(a.system_instruction ? { system_instruction: a.system_instruction } : {}), ...(a.response_format ? { response_format: a.response_format } : {}) };
-    const config: any = { maxOutputTokens: a.max_output_tokens, candidateCount: 1, ...(a.temperature !== undefined ? { temperature: a.temperature } : {}), ...(a.seed !== undefined ? { seed: a.seed } : {}), ...(a.system_instruction ? { systemInstruction: a.system_instruction } : {}) };
+        return { model, input: [{ type: 'user_input', content }], store: a.background === true, stream: false, ...(a.background !== undefined ? {background:a.background} : {}), generation_config: { ...(omitTokenLimit ? {} : { max_output_tokens: a.max_output_tokens }), ...(a.response_format?.type === 'video' && content.filter(p => p.type === 'image').length === 2 ? { video_config: { task: 'image_to_video' } } : {}), ...(a.temperature !== undefined ? { temperature: a.temperature } : {}), ...(a.seed !== undefined ? { seed: a.seed } : {}), ...(a.speech_config ? { speech_config: a.speech_config } : {}) }, ...(a.system_instruction ? { system_instruction: a.system_instruction } : {}), ...(a.response_format ? { response_format: a.response_format } : {}) };
+    const config: any = { ...(omitTokenLimit ? {} : { maxOutputTokens: a.max_output_tokens }), candidateCount: 1, ...(a.temperature !== undefined ? { temperature: a.temperature } : {}), ...(a.seed !== undefined ? { seed: a.seed } : {}), ...(a.system_instruction ? { systemInstruction: a.system_instruction } : {}) };
     if (a.response_format?.type === 'audio') {
         config.responseModalities = ['AUDIO'];
     }
